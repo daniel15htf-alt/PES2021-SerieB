@@ -1,0 +1,391 @@
+name: Compilar Serie B - diagnostico
+"on":
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  compilar:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Preparar codigo do observador
+        shell: bash
+        run: |
+          mkdir -p src testes
+          cat > src/ml_adapter.c <<'END_SERIEB_FILE_0'
+          #include "ml_adapter.h"
+          #include <string.h>
+          static int read_state(const ml_host*h,uint64_t id,ml_state*s){
+           if(!h||!h->load||!id||!s)return ML_INVALID;
+           memset(s,0,sizeof *s);int rc=h->load(h->ctx,id,s);
+           if(rc==1)return 1;
+           if(rc!=0)return ML_IO;
+           if(s->version!=ML_VERSION||s->career!=id||!s->season.ready||!s->season.year)return ML_CONFLICT;
+           return 0;
+          }
+          int ml_round_end(const ml_host*h,uint64_t id,uint32_t year,uint32_t round,const uint32_t*a,const uint32_t*b,uint32_t last,uint32_t end,const uint8_t*busy){
+           if(!h||!h->schedule||round!=38||!a||!b||!busy)return ML_INVALID;
+           ml_state old,next={0};int r=read_state(h,id,&old);if(r<0)return r;
+           if(r==0){
+            if(old.season.year==year)return memcmp(old.season.a,a,sizeof old.season.a)||memcmp(old.season.b,b,sizeof old.season.b)?ML_CONFLICT:ML_DUP;
+            if(!old.season.closed||year<=old.season.year)return ML_CONFLICT;
+           }
+           next.version=ML_VERSION;next.career=id;
+           if(sb_start(&next.season,year,a,b,last,end,busy))return ML_INVALID;
+           return h->schedule(h->ctx,r==0?&old:NULL,&next)==0?ML_OK:ML_IO;
+          }
+          int ml_match_end(const ml_host*h,uint64_t id,uint32_t year,uint32_t phase,uint32_t leg,uint32_t home,uint32_t away,uint32_t hg,uint32_t ag,uint32_t tie){
+           if(!h||!h->persist||phase<170||phase>171||leg>1)return ML_INVALID;
+           ml_state old;int r=read_state(h,id,&old);if(r!=0)return r==1?ML_PENDING:r;
+           if(old.season.year!=year)return ML_CONFLICT;
+           unsigned i=2*(phase-170)+leg;sb_match*m=&old.season.matches[i];sb_result*z=&old.season.results[i];
+           if(m->home!=home||m->away!=away)return ML_CONFLICT;
+           if(z->present)return z->home_goals==hg&&z->away_goals==ag&&z->tie_winner==tie?ML_DUP:ML_CONFLICT;
+           ml_state next=old;if(sb_submit(&next.season,year,phase,leg,home,away,hg,ag,tie))return ML_INVALID;
+           return h->persist(h->ctx,&old,&next)==0?ML_OK:ML_IO;
+          }
+          int ml_rollover(const ml_host*h,uint64_t id,uint32_t year,uint32_t day){
+           if(!h||!h->promote)return ML_INVALID;
+           ml_state old;int r=read_state(h,id,&old);if(r!=0)return r==1?ML_PENDING:r;
+           if(old.season.year!=year)return ML_CONFLICT;
+           if(old.season.closed)return ML_DUP;
+           sb_plan plan;if(sb_prepare(&old.season,year,day,&plan))return ML_PENDING;
+           ml_state next=old;if(sb_mark_committed(&next.season,year,day))return ML_INVALID;
+           return h->promote(h->ctx,&old,&next,&plan)==0?ML_OK:ML_IO;
+          }
+          END_SERIEB_FILE_0
+          cat > src/ml_adapter.h <<'END_SERIEB_FILE_1'
+          #ifndef ML_ADAPTER_H
+          #define ML_ADAPTER_H
+          #include "serie_b.h"
+          /* Host contract: operations must atomically update the actual game and its career-scoped
+           * checkpoint, or leave both unchanged. This is a portable event adapter, NOT a PS4 hook. */
+          #define ML_VERSION 1u
+          typedef struct { uint32_t version; uint64_t career; sb_season season; } ml_state;
+          typedef struct {
+           void *ctx;
+           /* return 0 loaded, 1 absent, negative error. Never load a different career. */
+           int (*load)(void*,uint64_t,ml_state*);
+           /* compare-and-swap checkpoint; before==NULL means no checkpoint. create all four fixtures atomically. */
+           int (*schedule)(void*,const ml_state*,const ml_state*);
+           /* persist result checkpoint with compare-and-swap. */
+           int (*persist)(void*,const ml_state*,const ml_state*);
+           /* apply both lists, club links and final checkpoint atomically. host verifies live division membership. */
+           int (*promote)(void*,const ml_state*,const ml_state*,const sb_plan*);
+          } ml_host;
+          enum { ML_OK=0, ML_DUP=1, ML_INVALID=-1, ML_IO=-2, ML_PENDING=-3, ML_CONFLICT=-4 };
+          int ml_round_end(const ml_host*,uint64_t,uint32_t,uint32_t,const uint32_t*,const uint32_t*,uint32_t,uint32_t,const uint8_t*);
+          int ml_match_end(const ml_host*,uint64_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t);
+          int ml_rollover(const ml_host*,uint64_t,uint32_t,uint32_t);
+          #endif
+          END_SERIEB_FILE_1
+          cat > src/observer.c <<'END_SERIEB_FILE_2'
+          #include "observer.h"
+          #include "signatures.h"
+          #include <string.h>
+          #define REG 0x1163cc4u
+          #define STRIDE 904u
+          #define COUNT 0x1273364u
+          static int get(sb_read_fn r,void*c,uint64_t a,void*out,size_t n){
+           if(!a||a>UINT64_MAX-n)return -1;
+           return r(c,a,out,n);
+          }
+          int sb_verify_signatures(sb_read_fn r,void*c,uint64_t base){
+           if(!r||!base||base>UINT64_MAX-0x6000000u)return -1;
+           for(unsigned i=0;i<sizeof signatures/sizeof signatures[0];++i){uint8_t bytes[16];if(get(r,c,base+signatures[i].rva,bytes,sizeof bytes)||memcmp(bytes,signatures[i].bytes,sizeof bytes))return -(int)(i+2);}
+           return 0;
+          }
+          static uint32_t hash_handles(const uint32_t *p,unsigned n){uint32_t h=2166136261u;for(unsigned i=0;i<n;i++){h^=p[i];h*=16777619u;}return h;}
+          int sb_observe(sb_read_fn r,void*c,uint64_t base,sb_snapshot*out){
+           if(!r||!out||!base||base>UINT64_MAX-0x6000000u)return -1;
+           uint64_t owner=0,edit=0,again=0;uint32_t count=0,count2=0;
+           if(get(r,c,base+0x5b4e398u,&owner,8)||!owner||owner>UINT64_MAX-0x60)return 1;
+           if(get(r,c,owner+0x58,&edit,8)||!edit||edit>UINT64_MAX-0x1da0000u)return 2;
+           if(get(r,c,edit+COUNT,&count,4)||count>300||count==0)return 3;
+           sb_snapshot s={0};s.active=count;s.count_a=s.count_b=s.count_170=s.count_171=UINT32_MAX;
+           for(unsigned i=0;i<count;i++){
+             uint64_t at=edit+REG+(uint64_t)i*STRIDE;uint16_t id=0;
+             if(get(r,c,at,&id,2))return 4;
+             uint32_t *target=0,*hash=0;
+             switch(id){case 29:target=&s.count_a;hash=&s.hash_a;break;case 163:target=&s.count_b;hash=&s.hash_b;break;case 170:target=&s.count_170;break;case 171:target=&s.count_171;break;default:continue;}
+             uint8_t n=0;uint32_t handles[48];if(*target!=UINT32_MAX||get(r,c,at+0x37e,&n,1)||(n&127)>48)return 5;
+             *target=n&127;if(hash&&*target){if(get(r,c,at+0x1e4,handles,*target*4))return 6;*hash=hash_handles(handles,*target);}
+           }
+           if(get(r,c,edit+COUNT,&count2,4)||count2!=count||get(r,c,base+0x5b4e398u,&again,8)||again!=owner||get(r,c,owner+0x58,&again,8)||again!=edit)return 7;
+           *out=s;return 0;
+          }
+          END_SERIEB_FILE_2
+          cat > src/observer.h <<'END_SERIEB_FILE_3'
+          #ifndef OBSERVER_H
+          #define OBSERVER_H
+          #include <stdint.h>
+          #include <stddef.h>
+          typedef int (*sb_read_fn)(void*,uint64_t,void*,size_t);
+          typedef struct { uint32_t active, count_a, count_b, count_170, count_171; uint32_t hash_a, hash_b; } sb_snapshot;
+          /* Reader must copy only readable ranges, returning nonzero on failure. No native calls/writes. */
+          int sb_observe(sb_read_fn,void*,uint64_t,sb_snapshot*);
+          int sb_verify_signatures(sb_read_fn,void*,uint64_t);
+          #endif
+          END_SERIEB_FILE_3
+          cat > src/plugin.c <<'END_SERIEB_FILE_4'
+          #include <Common.h>
+          #include <pthread.h>
+          #include <stdatomic.h>
+          #include "observer.h"
+          #include "ml_adapter.h"
+          #define PUBLIC __attribute__((visibility("default")))
+          #define MOD __attribute__((weak,visibility("hidden")))
+          PUBLIC const char *g_pluginName="serie_b_diagnostico";
+          PUBLIC const char *g_pluginDesc="BrasFootball Serie B: observador somente leitura";
+          PUBLIC const char *g_pluginAuth="Competition Engine";
+          PUBLIC uint32_t g_pluginVersion=0x00000206;
+          static pthread_t thread;
+          static atomic_int stop_requested;
+          static int started;
+          static uint64_t image_base;
+          /* No writes to executable, no hooks, no game calls. Query mapping before copying.
+           * The engine may change mappings concurrently: this is still an experimental observer. */
+          static int mapped_read(void*ctx,uint64_t addr,void*out,size_t n){
+           (void)ctx;
+           void *lo=0,*hi=0;int32_t prot=0;
+           if(!n||addr>UINT64_MAX-n||sceKernelQueryMemoryProtection((void*)(uintptr_t)addr,&lo,&hi,&prot)!=0||!(prot&1)||addr<(uintptr_t)lo||addr+n>(uintptr_t)hi)return -1;
+           memcpy(out,(const void*)(uintptr_t)addr,n);return 0;
+          }
+          static void *observe_loop(void *unused){
+           (void)unused;FILE *f=fopen("/data/serie_b_diagnostico.log","a");if(!f)return NULL;
+           fprintf(f,"START CUSA18676 01.03 | READ ONLY | no gameplay modifications\n");fflush(f);
+           int sig=sb_verify_signatures(mapped_read,NULL,image_base);
+           fprintf(f,"signature_check=%d (0=all seven match)\n",sig);fflush(f);
+           if(sig){fclose(f);return NULL;}
+           sb_snapshot previous={0};int prior=-999;
+           while(!atomic_load(&stop_requested)){
+             sb_snapshot snap={0};int rc=sb_observe(mapped_read,NULL,image_base,&snap);
+             if(rc!=prior||(!rc&&memcmp(&snap,&previous,sizeof snap))){
+               if(rc)fprintf(f,"snapshot unavailable rc=%d\n",rc);
+               else fprintf(f,"snapshot regs=%u A=%u B=%u p170=%u p171=%u hashA=%08x hashB=%08x (4294967295=absent)\n",snap.active,snap.count_a,snap.count_b,snap.count_170,snap.count_171,snap.hash_a,snap.hash_b);
+               fflush(f);previous=snap;prior=rc;
+             }
+             for(unsigned i=0;i<10&&!atomic_load(&stop_requested);i++)usleep(100000);
+           }
+           fprintf(f,"STOP\n");fclose(f);return NULL;
+          }
+          PUBLIC int32_t plugin_load(int32_t argc,const char *argv[]){
+           (void)argc;(void)argv;struct proc_info info={0};
+           if(started)return 0;
+           if(sys_sdk_proc_info(&info)!=0||strncmp(info.titleid,"CUSA18676",sizeof info.titleid)||strncmp(info.version,"01.03",sizeof info.version)||!info.base_address)return 0;
+           image_base=info.base_address;atomic_store(&stop_requested,0);
+           if(pthread_create(&thread,NULL,observe_loop,NULL)==0)started=1;
+           return 0;
+          }
+          PUBLIC int32_t plugin_unload(int32_t argc,const char *argv[]){(void)argc;(void)argv;if(started){atomic_store(&stop_requested,1);pthread_join(thread,NULL);started=0;}return 0;}
+          MOD int32_t module_start(int64_t argc,const void *args){(void)argc;(void)args;return 0;}
+          MOD int32_t module_stop(int64_t argc,const void *args){(void)argc;(void)args;return 0;}
+          END_SERIEB_FILE_4
+          cat > src/serie_b.c <<'END_SERIEB_FILE_5'
+          #include "serie_b.h"
+          #include <string.h>
+          static int unique(const uint32_t*a,const uint32_t*b){
+           for(unsigned i=0;i<40;i++){uint32_t x=i<20?a[i]:b[i-20];if(!x)return 0;for(unsigned j=0;j<i;j++)if(x==(j<20?a[j]:b[j-20]))return 0;}return 1;
+          }
+          int sb_start(sb_season*s,uint32_t year,const uint32_t*a,const uint32_t*b,uint32_t last,uint32_t end,const uint8_t*busy){
+           if(!s||!a||!b||!busy||!year||last<1||end>366||last>=end||!unique(a,b))return 1;
+           uint32_t x=0,y=0;for(uint32_t i=last+3;i<=end&&!y;i++)if(!busy[i])for(uint32_t j=i+3;j<=end;j++)if(!busy[j]){x=i;y=j;break;}
+           if(!y)return 2;
+           sb_season t={0};t.year=year;t.end_day=end;t.ready=1;memcpy(t.a,a,sizeof t.a);memcpy(t.b,b,sizeof t.b);
+           for(unsigned i=0;i<2;i++){uint32_t hi=b[2+i],lo=b[5-i];t.matches[2*i]=(sb_match){170+i,0,x,lo,hi};t.matches[2*i+1]=(sb_match){170+i,1,y,hi,lo};}
+           *s=t;return 0;
+          }
+          int sb_submit(sb_season*s,uint32_t year,uint32_t phase,uint32_t leg,uint32_t home,uint32_t away,uint32_t hg,uint32_t ag,uint32_t tie){
+           if(!s||!s->ready||s->closed||s->year!=year||phase<170||phase>171||leg>1||hg>65535||ag>65535)return 1;
+           unsigned i=2*(phase-170)+leg;const sb_match*m=&s->matches[i];if(m->home!=home||m->away!=away||s->results[i].present)return 2;
+           if(!leg&&tie)return 3;
+           if(leg){const sb_result*p=&s->results[i-1];if(!p->present)return 3;int equal=hg+p->away_goals==ag+p->home_goals;if(equal?(tie!=home&&tie!=away):tie!=0)return 3;}
+           s->results[i]=(sb_result){1,hg,ag,tie};return 0;
+          }
+          int sb_prepare(const sb_season*s,uint32_t year,uint32_t day,sb_plan*out){
+           if(!s||!out||!s->ready||s->closed||s->year!=year||day>s->end_day||day<s->matches[3].day||!unique(s->a,s->b))return 1;
+           for(unsigned i=0;i<4;i++)if(!s->results[i].present)return 2;
+           sb_plan p={0};p.up[0]=s->b[0];p.up[1]=s->b[1];
+           for(unsigned i=0;i<2;i++){const sb_result*a=&s->results[2*i],*z=&s->results[2*i+1];const sb_match*m=&s->matches[2*i+1];uint32_t h=z->home_goals+a->away_goals,v=z->away_goals+a->home_goals;p.up[2+i]=h==v?z->tie_winner:h>v?m->home:m->away;if(p.up[2+i]!=m->home&&p.up[2+i]!=m->away)return 3;}
+           memcpy(p.down,s->a+16,sizeof p.down);memcpy(p.a,s->a,16*sizeof(uint32_t));memcpy(p.a+16,p.up,sizeof p.up);
+           unsigned n=0;for(unsigned i=0;i<20;i++){int skip=0;for(unsigned j=0;j<4;j++)skip|=s->b[i]==p.up[j];if(!skip){if(n>=16)return 3;p.b[n++]=s->b[i];}}if(n!=16)return 3;memcpy(p.b+16,p.down,sizeof p.down);if(!unique(p.a,p.b))return 3;
+           *out=p;return 0;
+          }
+          int sb_mark_committed(sb_season*s,uint32_t year,uint32_t day){sb_plan p;if(sb_prepare(s,year,day,&p))return 1;s->closed=1;return 0;}
+          END_SERIEB_FILE_5
+          cat > src/serie_b.h <<'END_SERIEB_FILE_6'
+          #ifndef SERIE_B_H
+          #define SERIE_B_H
+          #include <stdint.h>
+          #define SB_N 20
+          #define SB_MATCHES 4
+          /* IDs here are database IDs, NOT native PS4 club handles. Phase IDs are lab labels. */
+          typedef struct {uint32_t phase,leg,day,home,away;} sb_match;
+          typedef struct {uint32_t present,home_goals,away_goals,tie_winner;} sb_result;
+          typedef struct {uint32_t year,a[20],b[20],end_day,ready,closed; sb_match matches[4]; sb_result results[4];} sb_season;
+          typedef struct {uint32_t a[20],b[20],up[4],down[4];} sb_plan;
+          /* Return 0 on success; nonzero on rejection. Failure leaves state unchanged. */
+          int sb_start(sb_season*,uint32_t,const uint32_t*,const uint32_t*,uint32_t,uint32_t,const uint8_t*);
+          int sb_submit(sb_season*,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t);
+          /* Pure transaction plan, no writes to game memory. Call after all results are final. */
+          int sb_prepare(const sb_season*,uint32_t,uint32_t,sb_plan*);
+          /* Only after a verified host transaction succeeds. Not a PS4 adapter. */
+          int sb_mark_committed(sb_season*,uint32_t,uint32_t);
+          #endif
+          END_SERIEB_FILE_6
+          cat > src/signatures.h <<'END_SERIEB_FILE_7'
+          #ifndef SIGNATURES_H
+          #define SIGNATURES_H
+          #include <stdint.h>
+          static const struct { const char *name; uint32_t rva; uint8_t bytes[16]; } signatures[] = {
+           {"owner",0x1add160,{0x48,0x8b,0x05,0x31,0x12,0x07,0x04,0xc3,0x90,0x90,0x90,0x90,0x90,0x90,0x90,0x90}},
+           {"lookup",0x1a92c00,{0x83,0xbf,0x68,0xea,0xd9,0x01,0x02,0x75,0x2e,0x48,0x81,0xc7,0xc4,0x3c,0x16,0x01}},
+           {"list_writer",0x1b33610,{0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x83,0xec}},
+           {"calendar",0x1bb6810,{0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x83,0xec}},
+           {"allocate",0x1b6be70,{0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x54,0x53,0x49,0x89,0xf6,0x49,0x89}},
+           {"knockout",0x189d520,{0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x81,0xec}},
+           {"season_task",0x182fd80,{0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x53,0x48,0x83,0xec,0x18,0x4c,0x8b,0x3d}},
+          };
+          #endif
+          END_SERIEB_FILE_7
+          cat > testes/test_adapter.c <<'END_SERIEB_FILE_8'
+          #include "ml_adapter.h"
+          #include <assert.h>
+          #include <string.h>
+          #include <stdio.h>
+          typedef struct { int present,fail,scheduled,committed; ml_state saved; sb_plan plan; } fake;
+          static int load(void*p,uint64_t id,ml_state*s){fake*f=p;if(!f->present||f->saved.career!=id)return 1;*s=f->saved;return 0;}
+          static int cas(fake*f,const ml_state*old,const ml_state*n){if(f->fail)return -1;if(old?(!f->present||memcmp(old,&f->saved,sizeof *old)):f->present)return -1;f->saved=*n;f->present=1;return 0;}
+          static int sched(void*p,const ml_state*o,const ml_state*n){fake*f=p;if(cas(f,o,n))return -1;f->scheduled+=4;return 0;}
+          static int persist(void*p,const ml_state*o,const ml_state*n){return cas(p,o,n);}
+          static int promote(void*p,const ml_state*o,const ml_state*n,const sb_plan*plan){fake*f=p;if(cas(f,o,n))return -1;f->plan=*plan;f->committed++;return 0;}
+          int main(void){uint32_t a[20],b[20];uint8_t busy[367]={0};for(unsigned i=0;i<20;i++){a[i]=i+1;b[i]=i+21;}unsigned count=0;
+          for(unsigned w=0;w<4;w++)for(unsigned tied=0;tied<2;tied++)for(unsigned repeat=0;repeat<10;repeat++){
+           fake f={0};ml_host h={&f,load,sched,persist,promote};uint64_t id=1000+repeat;
+           assert(ml_round_end(&h,id,2026,37,a,b,325,355,busy)==ML_INVALID);
+           f.fail=1;assert(ml_round_end(&h,id,2026,38,a,b,325,355,busy)==ML_IO&&!f.present&&f.scheduled==0);f.fail=0;
+           assert(ml_round_end(&h,id,2026,38,a,b,325,355,busy)==ML_OK&&f.scheduled==4);
+           assert(ml_round_end(&h,id,2026,38,a,b,325,355,busy)==ML_DUP&&f.scheduled==4);
+           assert(ml_rollover(&h,id,2026,355)==ML_PENDING);
+           assert(ml_rollover(&h,id+100,2026,355)==ML_PENDING);
+           for(unsigned i=0;i<4;i++){sb_match m=f.saved.season.matches[i];unsigned away=(w>>(i/2))&1;uint32_t hg=0,ag=0,tie=0;if(m.leg){if(tied)tie=away?m.away:m.home;else if(away)ag=2;else hg=2;}
+           f.fail=1;assert(ml_match_end(&h,id,2026,m.phase,m.leg,m.home,m.away,hg,ag,tie)==ML_IO&&!f.saved.season.results[i].present);f.fail=0;
+           assert(ml_match_end(&h,id,2026,m.phase,m.leg,m.home,m.away,hg,ag,tie)==ML_OK);
+           assert(ml_match_end(&h,id,2026,m.phase,m.leg,m.home,m.away,hg,ag,tie)==ML_DUP);
+           assert(ml_match_end(&h,id,2026,m.phase,m.leg,m.home,m.away,hg+1,ag,tie)==ML_CONFLICT);
+           }
+           f.fail=1;assert(ml_rollover(&h,id,2026,355)==ML_IO&&!f.saved.season.closed&&!f.committed);f.fail=0;
+           assert(ml_rollover(&h,id,2026,355)==ML_OK&&f.committed==1);
+           assert(ml_rollover(&h,id,2026,355)==ML_DUP&&f.committed==1);
+           assert(f.plan.up[0]==21&&f.plan.up[1]==22&&f.plan.up[2]==((w&1)?26:23)&&f.plan.up[3]==((w&2)?25:24));
+           assert(ml_round_end(&h,id,2027,38,f.plan.a,f.plan.b,325,355,busy)==ML_OK&&f.scheduled==8);
+           count++;
+          }
+          printf("PASS: %u fluxos com host simulado, falhas de transacao, reenvios, conflito, isolamento de carreira e proxima temporada.\n",count);return 0;}
+          END_SERIEB_FILE_8
+          cat > testes/test_observer.c <<'END_SERIEB_FILE_9'
+          #include "observer.h"
+          #include "signatures.h"
+          #include <assert.h>
+          #include <stdlib.h>
+          #include <stdio.h>
+          #include <string.h>
+          #define BASE 0x400000ull
+          #define OWNER 0x10000000ull
+          #define EDIT 0x20000000ull
+          static unsigned char *edit;static uint64_t owner=OWNER,ep=EDIT;static int bad=0;
+          static int read_mock(void*c,uint64_t a,void*out,size_t n){(void)c;
+           for(unsigned i=0;i<sizeof signatures/sizeof signatures[0];i++)if(a==BASE+signatures[i].rva&&n==16){memcpy(out,signatures[i].bytes,n);if(bad&&i==2)((unsigned char*)out)[0]^=1;return 0;}
+           if(a==BASE+0x5b4e398&&n==8){memcpy(out,&owner,8);return 0;}if(a==OWNER+0x58&&n==8){memcpy(out,&ep,8);return 0;}
+           if(a>=EDIT&&a-EDIT<=0x1274000&&n<=0x1274000-(a-EDIT)){memcpy(out,edit+(a-EDIT),n);return 0;}return -1;
+          }
+          static void setrow(unsigned i,uint16_t id,unsigned n){unsigned char*p=edit+0x1163cc4+i*904;memcpy(p,&id,2);p[0x37e]=n;for(unsigned j=0;j<n&&j<48;j++){uint32_t h=j+1;memcpy(p+0x1e4+4*j,&h,4);}}
+          int main(void){edit=calloc(1,0x1274000);assert(edit);sb_snapshot s;
+           assert(sb_verify_signatures(read_mock,0,BASE)==0);bad=1;assert(sb_verify_signatures(read_mock,0,BASE)==-4);bad=0;
+           assert(sb_observe(read_mock,0,BASE,&s)==3);uint32_t count=2;memcpy(edit+0x1273364,&count,4);setrow(0,29,20);setrow(1,163,20);
+           assert(!sb_observe(read_mock,0,BASE,&s)&&s.active==2&&s.count_a==20&&s.count_b==20&&s.count_170==UINT32_MAX);
+           count=4;memcpy(edit+0x1273364,&count,4);setrow(2,170,2);setrow(3,171,2);assert(!sb_observe(read_mock,0,BASE,&s)&&s.count_170==2&&s.count_171==2);
+           setrow(3,170,2);assert(sb_observe(read_mock,0,BASE,&s)==5);setrow(3,171,49);assert(sb_observe(read_mock,0,BASE,&s)==5);
+           count=301;memcpy(edit+0x1273364,&count,4);assert(sb_observe(read_mock,0,BASE,&s)==3);owner=0;assert(sb_observe(read_mock,0,BASE,&s)==1);free(edit);puts("PASS: observer mock signatures, absent IDs, present IDs, duplicate IDs, invalid count, null owner.");}
+          END_SERIEB_FILE_9
+          cat > testar.sh <<'END_SERIEB_FILE_10'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          cd "$(dirname "$0")"
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          cc -std=c11 -Wall -Wextra -Werror -Isrc src/serie_b.c src/ml_adapter.c testes/test_adapter.c -o "$tmp/adapter"
+          "$tmp/adapter"
+          cc -std=c11 -Wall -Wextra -Werror -Isrc src/observer.c testes/test_observer.c -o "$tmp/observer"
+          "$tmp/observer"
+          END_SERIEB_FILE_10
+          cat > compilar.sh <<'END_SERIEB_FILE_11'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          cd "$(dirname "$0")"
+          : "${OO_PS4_TOOLCHAIN:?OpenOrbis ausente}"
+          : "${GOLDHEN_SDK:?SDK ausente}"
+          mkdir -p build saida
+          rm -f saida/serie_b_diagnostico.prx saida/SHA256SUMS.txt
+          # Build only the read-only observer, never the experimental gameplay adapter.
+          for unit in plugin observer; do
+            clang --target=x86_64-pc-freebsd12-elf -std=gnu11 -O2 -fPIC -funwind-tables \
+              -isysroot "$OO_PS4_TOOLCHAIN" -isystem "$OO_PS4_TOOLCHAIN/include" \
+              -I"$GOLDHEN_SDK/include" -Isrc -c "src/$unit.c" -o "build/$unit.o"
+          done
+          ld.lld -m elf_x86_64 -pie --script "$OO_PS4_TOOLCHAIN/link.x" -e _init --eh-frame-hdr \
+            -L"$OO_PS4_TOOLCHAIN/lib" -L"$GOLDHEN_SDK" "$GOLDHEN_SDK/build/crtprx.o" \
+            build/plugin.o build/observer.o -lGoldHEN_Hook -lSceLibcInternal -lkernel -lSceSysmodule \
+            -o build/serie_b_diagnostico.elf
+          "$OO_PS4_TOOLCHAIN/bin/linux/create-fself" -in=build/serie_b_diagnostico.elf \
+            -out=build/serie_b_diagnostico.oelf --lib=saida/serie_b_diagnostico.prx --paid 0x3800000000000011
+          test -s saida/serie_b_diagnostico.prx
+          (cd saida && sha256sum serie_b_diagnostico.prx > SHA256SUMS.txt)
+          END_SERIEB_FILE_11
+      - name: Testes locais do codigo
+        run: bash testar.sh
+      - name: Preparar LLVM 18
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-18 llvm-18 lld-18 unzip
+          mkdir -p "$RUNNER_TEMP/llvm18-bin"
+          for t in clang clang++ llvm-ar ld.lld; do
+            ln -s "$(command -v "$t-18")" "$RUNNER_TEMP/llvm18-bin/$t"
+          done
+          echo "$RUNNER_TEMP/llvm18-bin" >> "$GITHUB_PATH"
+      - name: Baixar OpenOrbis oficial
+        run: |
+          mkdir -p "$RUNNER_TEMP/oo"
+          cd "$RUNNER_TEMP/oo"
+          curl --fail --location --retry 3 --output toolchain.zip https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/download/v0.5.3/toolchain-llvm-18.2.zip
+          echo '5006bb8629a40093b712fac971456fa4d5ad3fafaadb16d11c10b8a93b8b496f  toolchain.zip' | sha256sum -c -
+          unzip -q toolchain.zip
+          tar -xzf toolchain-llvm-18.tar.gz
+          root="$PWD/OpenOrbis/PS4Toolchain"
+          test -f "$root/link.x"
+          test -x "$root/bin/linux/create-fself"
+          echo "OO_PS4_TOOLCHAIN=$root" >> "$GITHUB_ENV"
+      - name: Preparar SDK oficial
+        run: |
+          git clone --depth 1 https://github.com/GoldHEN/GoldHEN_Plugins_SDK.git "$RUNNER_TEMP/goldhen-sdk"
+          cd "$RUNNER_TEMP/goldhen-sdk"
+          git rev-parse HEAD
+          make -j1
+          test -s libGoldHEN_Hook.a
+          test -s build/crtprx.o
+          echo "GOLDHEN_SDK=$PWD" >> "$GITHUB_ENV"
+      - name: Compilar PRX de diagnostico
+        run: |
+          mkdir -p saida
+          printf 'OpenOrbis v0.5.3\nGoldHEN SDK commit: ' > saida/BUILD_INFO.txt
+          git -C "$GOLDHEN_SDK" rev-parse HEAD >> saida/BUILD_INFO.txt
+          clang --version >> saida/BUILD_INFO.txt
+          bash compilar.sh 2>&1 | tee saida/RELATORIO_GERADOR.txt
+        shell: bash
+      - name: Disponibilizar PRX
+        uses: actions/upload-artifact@v4
+        with:
+          name: serie_b_diagnostico
+          path: saida/
+          if-no-files-found: error
+          retention-days: 7
