@@ -1,4 +1,4 @@
-name: Serie B - teste de relatorio V2.0.12
+name: Serie B - teste de log kernel V2.0.13
 "on":
   workflow_dispatch:
 permissions:
@@ -8,28 +8,27 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
-      - name: Preparar teste de relatorio
+      - name: Preparar teste de log kernel
         shell: bash
         run: |
           mkdir -p src
           cat > src/plugin.c <<'END_PLUGIN'
           #include <stdint.h>
-          #include <stdio.h>
-          #ifndef LOG_PATH
-          #define LOG_PATH "/data/serie_b_teste_log.log"
-          #endif
+          #include <orbis/libkernel.h>
+          #include <fcntl.h>
           #define PUBLIC __attribute__((visibility("default")))
           #define MOD __attribute__((weak,visibility("hidden")))
-          PUBLIC const char *g_pluginName="serie_b_teste_log";
-          PUBLIC const char *g_pluginDesc="Serie B: teste de escrita de relatorio";
+          PUBLIC const char *g_pluginName="serie_b_log_kernel";
+          PUBLIC const char *g_pluginDesc="Serie B: teste de log sem stdio";
           PUBLIC const char *g_pluginAuth="Competition Engine";
-          PUBLIC uint32_t g_pluginVersion=0x0000020C;
+          PUBLIC uint32_t g_pluginVersion=0x0000020D;
+          static const char message[]="START V2.0.13 | kernel file IO | no gameplay changes\n";
           PUBLIC int32_t plugin_load(int32_t argc,const char *argv[]){
               (void)argc;(void)argv;
-              FILE *f=fopen(LOG_PATH,"a");
-              if(f){
-                  fputs("START V2.0.12 | plugin_load | LOG ONLY | no memory reads or threads\n",f);
-                  fclose(f);
+              int32_t fd=sceKernelOpen("/data/serie_b_log_kernel.log",O_WRONLY|O_CREAT|O_APPEND,0600);
+              if(fd>=0){
+                  (void)sceKernelWrite(fd,message,sizeof(message)-1);
+                  (void)sceKernelClose(fd);
               }
               return 0;
           }
@@ -44,7 +43,7 @@ jobs:
           : "${OO_PS4_TOOLCHAIN:?OpenOrbis ausente}"
           : "${GOLDHEN_SDK:?SDK ausente}"
           mkdir -p build saida
-          rm -f saida/serie_b_teste_log.prx saida/SHA256SUMS.txt
+          rm -f saida/serie_b_log_kernel.prx saida/SHA256SUMS.txt
           # Build only the logging test, no observer or gameplay adapter.
           for unit in plugin; do
             clang --target=x86_64-pc-freebsd12-elf -std=gnu11 -O2 -fPIC -funwind-tables \
@@ -54,11 +53,11 @@ jobs:
           ld.lld -m elf_x86_64 -pie --script "$OO_PS4_TOOLCHAIN/link.x" -e _init --eh-frame-hdr \
             -L"$OO_PS4_TOOLCHAIN/lib" -L"$GOLDHEN_SDK" "$GOLDHEN_SDK/build/crtprx.o" \
             build/plugin.o -lGoldHEN_Hook -lSceLibcInternal -lkernel -lSceSysmodule \
-            -o build/serie_b_teste_log.elf
-          "$OO_PS4_TOOLCHAIN/bin/linux/create-fself" -in=build/serie_b_teste_log.elf \
-            -out=build/serie_b_teste_log.oelf --lib=saida/serie_b_teste_log.prx --paid 0x3800000000000011
-          test -s saida/serie_b_teste_log.prx
-          (cd saida && sha256sum serie_b_teste_log.prx > SHA256SUMS.txt)
+            -o build/serie_b_log_kernel.elf
+          "$OO_PS4_TOOLCHAIN/bin/linux/create-fself" -in=build/serie_b_log_kernel.elf \
+            -out=build/serie_b_log_kernel.oelf --lib=saida/serie_b_log_kernel.prx --paid 0x3800000000000011
+          test -s saida/serie_b_log_kernel.prx
+          (cd saida && sha256sum serie_b_log_kernel.prx > SHA256SUMS.txt)
           END_BUILD
       - name: Preparar LLVM 18
         run: |
@@ -90,7 +89,7 @@ jobs:
           test -s libGoldHEN_Hook.a
           test -s build/crtprx.o
           echo "GOLDHEN_SDK=$PWD" >> "$GITHUB_ENV"
-      - name: Compilar PRX de teste de relatorio
+      - name: Compilar PRX de teste de log kernel
         run: |
           mkdir -p saida
           printf 'OpenOrbis v0.5.3\nGoldHEN SDK commit: ' > saida/BUILD_INFO.txt
@@ -101,7 +100,7 @@ jobs:
       - name: Disponibilizar PRX
         uses: actions/upload-artifact@v4
         with:
-          name: serie_b_teste_log
+          name: serie_b_log_kernel
           path: saida/
           if-no-files-found: error
           retention-days: 7
