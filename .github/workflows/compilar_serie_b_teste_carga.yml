@@ -1,4 +1,4 @@
-name: Serie B - teste de carregamento
+name: Serie B - teste de relatorio V2.0.12
 "on":
   workflow_dispatch:
 permissions:
@@ -8,19 +8,31 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
-      - name: Preparar teste minimo
+      - name: Preparar teste de relatorio
         shell: bash
         run: |
           mkdir -p src
           cat > src/plugin.c <<'END_PLUGIN'
           #include <stdint.h>
+          #include <stdio.h>
+          #ifndef LOG_PATH
+          #define LOG_PATH "/data/serie_b_teste_log.log"
+          #endif
           #define PUBLIC __attribute__((visibility("default")))
           #define MOD __attribute__((weak,visibility("hidden")))
-          PUBLIC const char *g_pluginName="serie_b_teste_carga";
-          PUBLIC const char *g_pluginDesc="Serie B: teste de carregamento sem operacoes";
+          PUBLIC const char *g_pluginName="serie_b_teste_log";
+          PUBLIC const char *g_pluginDesc="Serie B: teste de escrita de relatorio";
           PUBLIC const char *g_pluginAuth="Competition Engine";
-          PUBLIC uint32_t g_pluginVersion=0x0000020B;
-          PUBLIC int32_t plugin_load(int32_t argc,const char *argv[]){(void)argc;(void)argv;return 0;}
+          PUBLIC uint32_t g_pluginVersion=0x0000020C;
+          PUBLIC int32_t plugin_load(int32_t argc,const char *argv[]){
+              (void)argc;(void)argv;
+              FILE *f=fopen(LOG_PATH,"a");
+              if(f){
+                  fputs("START V2.0.12 | plugin_load | LOG ONLY | no memory reads or threads\n",f);
+                  fclose(f);
+              }
+              return 0;
+          }
           PUBLIC int32_t plugin_unload(int32_t argc,const char *argv[]){(void)argc;(void)argv;return 0;}
           MOD int32_t module_start(int64_t argc,const void *args){(void)argc;(void)args;return 0;}
           MOD int32_t module_stop(int64_t argc,const void *args){(void)argc;(void)args;return 0;}
@@ -32,8 +44,8 @@ jobs:
           : "${OO_PS4_TOOLCHAIN:?OpenOrbis ausente}"
           : "${GOLDHEN_SDK:?SDK ausente}"
           mkdir -p build saida
-          rm -f saida/serie_b_teste_carga.prx saida/SHA256SUMS.txt
-          # Build only the minimal loader test, no observer or gameplay adapter.
+          rm -f saida/serie_b_teste_log.prx saida/SHA256SUMS.txt
+          # Build only the logging test, no observer or gameplay adapter.
           for unit in plugin; do
             clang --target=x86_64-pc-freebsd12-elf -std=gnu11 -O2 -fPIC -funwind-tables \
               -isysroot "$OO_PS4_TOOLCHAIN" -isystem "$OO_PS4_TOOLCHAIN/include" \
@@ -42,11 +54,11 @@ jobs:
           ld.lld -m elf_x86_64 -pie --script "$OO_PS4_TOOLCHAIN/link.x" -e _init --eh-frame-hdr \
             -L"$OO_PS4_TOOLCHAIN/lib" -L"$GOLDHEN_SDK" "$GOLDHEN_SDK/build/crtprx.o" \
             build/plugin.o -lGoldHEN_Hook -lSceLibcInternal -lkernel -lSceSysmodule \
-            -o build/serie_b_teste_carga.elf
-          "$OO_PS4_TOOLCHAIN/bin/linux/create-fself" -in=build/serie_b_teste_carga.elf \
-            -out=build/serie_b_teste_carga.oelf --lib=saida/serie_b_teste_carga.prx --paid 0x3800000000000011
-          test -s saida/serie_b_teste_carga.prx
-          (cd saida && sha256sum serie_b_teste_carga.prx > SHA256SUMS.txt)
+            -o build/serie_b_teste_log.elf
+          "$OO_PS4_TOOLCHAIN/bin/linux/create-fself" -in=build/serie_b_teste_log.elf \
+            -out=build/serie_b_teste_log.oelf --lib=saida/serie_b_teste_log.prx --paid 0x3800000000000011
+          test -s saida/serie_b_teste_log.prx
+          (cd saida && sha256sum serie_b_teste_log.prx > SHA256SUMS.txt)
           END_BUILD
       - name: Preparar LLVM 18
         run: |
@@ -78,7 +90,7 @@ jobs:
           test -s libGoldHEN_Hook.a
           test -s build/crtprx.o
           echo "GOLDHEN_SDK=$PWD" >> "$GITHUB_ENV"
-      - name: Compilar PRX de teste de carga
+      - name: Compilar PRX de teste de relatorio
         run: |
           mkdir -p saida
           printf 'OpenOrbis v0.5.3\nGoldHEN SDK commit: ' > saida/BUILD_INFO.txt
@@ -89,7 +101,7 @@ jobs:
       - name: Disponibilizar PRX
         uses: actions/upload-artifact@v4
         with:
-          name: serie_b_teste_carga
+          name: serie_b_teste_log
           path: saida/
           if-no-files-found: error
           retention-days: 7
