@@ -1,0 +1,95 @@
+name: Serie B - teste de carregamento
+"on":
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  compilar:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Preparar teste minimo
+        shell: bash
+        run: |
+          mkdir -p src
+          cat > src/plugin.c <<'END_PLUGIN'
+          #include <stdint.h>
+          #define PUBLIC __attribute__((visibility("default")))
+          #define MOD __attribute__((weak,visibility("hidden")))
+          PUBLIC const char *g_pluginName="serie_b_teste_carga";
+          PUBLIC const char *g_pluginDesc="Serie B: teste de carregamento sem operacoes";
+          PUBLIC const char *g_pluginAuth="Competition Engine";
+          PUBLIC uint32_t g_pluginVersion=0x0000020B;
+          PUBLIC int32_t plugin_load(int32_t argc,const char *argv[]){(void)argc;(void)argv;return 0;}
+          PUBLIC int32_t plugin_unload(int32_t argc,const char *argv[]){(void)argc;(void)argv;return 0;}
+          MOD int32_t module_start(int64_t argc,const void *args){(void)argc;(void)args;return 0;}
+          MOD int32_t module_stop(int64_t argc,const void *args){(void)argc;(void)args;return 0;}
+          END_PLUGIN
+          cat > compilar.sh <<'END_BUILD'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          cd "$(dirname "$0")"
+          : "${OO_PS4_TOOLCHAIN:?OpenOrbis ausente}"
+          : "${GOLDHEN_SDK:?SDK ausente}"
+          mkdir -p build saida
+          rm -f saida/serie_b_teste_carga.prx saida/SHA256SUMS.txt
+          # Build only the minimal loader test, no observer or gameplay adapter.
+          for unit in plugin; do
+            clang --target=x86_64-pc-freebsd12-elf -std=gnu11 -O2 -fPIC -funwind-tables \
+              -isysroot "$OO_PS4_TOOLCHAIN" -isystem "$OO_PS4_TOOLCHAIN/include" \
+              -I"$GOLDHEN_SDK/include" -Isrc -c "src/$unit.c" -o "build/$unit.o"
+          done
+          ld.lld -m elf_x86_64 -pie --script "$OO_PS4_TOOLCHAIN/link.x" -e _init --eh-frame-hdr \
+            -L"$OO_PS4_TOOLCHAIN/lib" -L"$GOLDHEN_SDK" "$GOLDHEN_SDK/build/crtprx.o" \
+            build/plugin.o -lGoldHEN_Hook -lSceLibcInternal -lkernel -lSceSysmodule \
+            -o build/serie_b_teste_carga.elf
+          "$OO_PS4_TOOLCHAIN/bin/linux/create-fself" -in=build/serie_b_teste_carga.elf \
+            -out=build/serie_b_teste_carga.oelf --lib=saida/serie_b_teste_carga.prx --paid 0x3800000000000011
+          test -s saida/serie_b_teste_carga.prx
+          (cd saida && sha256sum serie_b_teste_carga.prx > SHA256SUMS.txt)
+          END_BUILD
+      - name: Preparar LLVM 18
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-18 llvm-18 lld-18 unzip
+          mkdir -p "$RUNNER_TEMP/llvm18-bin"
+          for t in clang clang++ llvm-ar ld.lld; do
+            ln -s "$(command -v "$t-18")" "$RUNNER_TEMP/llvm18-bin/$t"
+          done
+          echo "$RUNNER_TEMP/llvm18-bin" >> "$GITHUB_PATH"
+      - name: Baixar OpenOrbis oficial
+        run: |
+          mkdir -p "$RUNNER_TEMP/oo"
+          cd "$RUNNER_TEMP/oo"
+          curl --fail --location --retry 3 --output toolchain.zip https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/download/v0.5.3/toolchain-llvm-18.2.zip
+          echo '5006bb8629a40093b712fac971456fa4d5ad3fafaadb16d11c10b8a93b8b496f  toolchain.zip' | sha256sum -c -
+          unzip -q toolchain.zip
+          tar -xzf toolchain-llvm-18.tar.gz
+          root="$PWD/OpenOrbis/PS4Toolchain"
+          test -f "$root/link.x"
+          test -x "$root/bin/linux/create-fself"
+          echo "OO_PS4_TOOLCHAIN=$root" >> "$GITHUB_ENV"
+      - name: Preparar SDK oficial
+        run: |
+          git clone --depth 1 https://github.com/GoldHEN/GoldHEN_Plugins_SDK.git "$RUNNER_TEMP/goldhen-sdk"
+          cd "$RUNNER_TEMP/goldhen-sdk"
+          git rev-parse HEAD
+          make -j1
+          test -s libGoldHEN_Hook.a
+          test -s build/crtprx.o
+          echo "GOLDHEN_SDK=$PWD" >> "$GITHUB_ENV"
+      - name: Compilar PRX de teste de carga
+        run: |
+          mkdir -p saida
+          printf 'OpenOrbis v0.5.3\nGoldHEN SDK commit: ' > saida/BUILD_INFO.txt
+          git -C "$GOLDHEN_SDK" rev-parse HEAD >> saida/BUILD_INFO.txt
+          clang --version >> saida/BUILD_INFO.txt
+          bash compilar.sh 2>&1 | tee saida/RELATORIO_GERADOR.txt
+        shell: bash
+      - name: Disponibilizar PRX
+        uses: actions/upload-artifact@v4
+        with:
+          name: serie_b_teste_carga
+          path: saida/
+          if-no-files-found: error
+          retention-days: 7
